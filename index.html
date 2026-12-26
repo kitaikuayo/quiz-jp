@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
   <title>Hiragana and Katakana quiz</title>
   <style>
     /* =====================================================================
@@ -2018,7 +2019,7 @@
         }, 2500);
       }
 
-      function stopAllAudio() {
+function stopAllAudio() {
         audioEngine.requestToken += 1;
         if (audioEngine.cancelTimerId) {
           clearTimeout(audioEngine.cancelTimerId);
@@ -2026,12 +2027,16 @@
         }
         if (typeof window.speechSynthesis !== "undefined") {
           try {
-            window.speechSynthesis.cancel();
+            if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+              window.speechSynthesis.cancel();
+            }
           } catch (err) {}
         }
         audioEngine.activeUtterance = null;
         if (audioEngine.activeAudioEl) {
           try {
+            audioEngine.activeAudioEl.onended = null;
+            audioEngine.activeAudioEl.onerror = null;
             audioEngine.activeAudioEl.pause();
             audioEngine.activeAudioEl.src = "";
           } catch (err) {}
@@ -2040,43 +2045,115 @@
         clearPlayingIndicator();
       }
 
-      function playFallbackAudio(ttsText, token, btnEl) {
+      function speakViaSpeechSynthesis(ttsText, token, btnEl, allowFallback) {
+        if (token !== audioEngine.requestToken) return false;
+        if (typeof window.speechSynthesis === "undefined") {
+          if (allowFallback) {
+            playFallbackAudio(ttsText, token, btnEl, false);
+            return true;
+          }
+          clearPlayingIndicator();
+          showAudioError("Japanese audio unavailable on this device/browser");
+          return false;
+        }
+
+        try {
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+
+          const utterance = new SpeechSynthesisUtterance(ttsText);
+          if (audioEngine.jaVoice) {
+            utterance.voice = audioEngine.jaVoice;
+          }
+          utterance.lang = "ja-JP";
+          utterance.rate = Number(prefs.speechRate) || 0.95;
+          utterance.pitch = 1.0;
+          utterance.volume = 1.0;
+          audioEngine.activeUtterance = utterance;
+
+          utterance.onend = () => {
+            if (token !== audioEngine.requestToken) return;
+            audioEngine.activeUtterance = null;
+            clearPlayingIndicator();
+          };
+
+          utterance.onerror = (event) => {
+            if (token !== audioEngine.requestToken) return;
+            audioEngine.activeUtterance = null;
+            if (event && (event.error === "canceled" || event.error === "interrupted")) {
+              clearPlayingIndicator();
+              return;
+            }
+            console.warn("SpeechSynthesis error:", event ? event.error : "unknown");
+            if (allowFallback) {
+              playFallbackAudio(ttsText, token, btnEl, false);
+            } else {
+              clearPlayingIndicator();
+              showAudioError("Japanese audio unavailable on this device/browser");
+            }
+          };
+
+          window.speechSynthesis.speak(utterance);
+          return true;
+        } catch (err) {
+          console.warn("SpeechSynthesis exception:", err);
+          if (allowFallback) {
+            playFallbackAudio(ttsText, token, btnEl, false);
+            return true;
+          }
+          clearPlayingIndicator();
+          showAudioError("Japanese audio unavailable on this device/browser");
+          return false;
+        }
+      }
+
+      function playFallbackAudio(ttsText, token, btnEl, allowSpeechRetry = false) {
         if (token !== audioEngine.requestToken) return;
+        let handled = false;
+
+        const handleFailure = (reason) => {
+          if (handled || token !== audioEngine.requestToken) return;
+          handled = true;
+          console.warn("Fallback audio error:", reason);
+          audioEngine.activeAudioEl = null;
+
+          if (allowSpeechRetry && typeof window.speechSynthesis !== "undefined") {
+            speakViaSpeechSynthesis(ttsText, token, btnEl, false);
+          } else {
+            clearPlayingIndicator();
+            showAudioError("Japanese audio unavailable on this device/browser");
+          }
+        };
+
         try {
           const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ja&q=${encodeURIComponent(ttsText)}`;
           const audio = new Audio();
-          audio.referrerPolicy = "no-referrer";
-          audio.playbackRate = Number(prefs.speechRate) || 0.95;
+          audio.preload = "auto";
+          const rate = Number(prefs.speechRate) || 0.95;
+          audio.defaultPlaybackRate = rate;
+          audio.playbackRate = rate;
+          audio.onloadedmetadata = () => {
+            audio.playbackRate = rate;
+          };
           audio.src = url;
           audioEngine.activeAudioEl = audio;
 
-          const finish = () => {
-            if (token !== audioEngine.requestToken) return;
+          audio.onended = () => {
+            if (handled || token !== audioEngine.requestToken) return;
+            handled = true;
             audioEngine.activeAudioEl = null;
             clearPlayingIndicator();
           };
 
-          audio.onended = finish;
-          audio.onerror = () => {
-            if (token !== audioEngine.requestToken) return;
-            audioEngine.activeAudioEl = null;
-            clearPlayingIndicator();
-            showAudioError("Japanese audio unavailable on this device/browser");
-          };
+          audio.onerror = () => handleFailure("audio element error");
 
           const playPromise = audio.play();
           if (playPromise && typeof playPromise.catch === "function") {
-            playPromise.catch(() => {
-              if (token !== audioEngine.requestToken) return;
-              audioEngine.activeAudioEl = null;
-              clearPlayingIndicator();
-              showAudioError("Japanese audio unavailable on this device/browser");
-            });
+            playPromise.catch((err) => handleFailure(err));
           }
         } catch (err) {
-          if (token !== audioEngine.requestToken) return;
-          clearPlayingIndicator();
-          showAudioError("Japanese audio unavailable on this device/browser");
+          handleFailure(err);
         }
       }
 
@@ -2085,42 +2162,19 @@
         stopAllAudio();
         clearAudioError();
 
+        if (!audioEngine.jaVoice) {
+          selectJapaneseVoice();
+        }
+
         const token = audioEngine.requestToken;
         const ttsText = getTtsText(rawKana);
         const btnEl = targetBtn || els.speakBtn;
         setPlayingIndicator(btnEl);
 
         if (typeof window.speechSynthesis !== "undefined" && audioEngine.jaVoice) {
-          audioEngine.cancelTimerId = setTimeout(() => {
-            if (token !== audioEngine.requestToken) return;
-            try {
-              const utterance = new SpeechSynthesisUtterance(ttsText);
-              utterance.voice = audioEngine.jaVoice;
-              utterance.lang = "ja-JP";
-              utterance.rate = Number(prefs.speechRate) || 0.95;
-              utterance.pitch = 1.0;
-              utterance.volume = 1.0;
-              audioEngine.activeUtterance = utterance;
-
-              utterance.onend = () => {
-                if (token !== audioEngine.requestToken) return;
-                audioEngine.activeUtterance = null;
-                clearPlayingIndicator();
-              };
-
-              utterance.onerror = () => {
-                if (token !== audioEngine.requestToken) return;
-                audioEngine.activeUtterance = null;
-                playFallbackAudio(ttsText, token, btnEl);
-              };
-
-              window.speechSynthesis.speak(utterance);
-            } catch (err) {
-              playFallbackAudio(ttsText, token, btnEl);
-            }
-          }, 30);
+          speakViaSpeechSynthesis(ttsText, token, btnEl, true);
         } else {
-          playFallbackAudio(ttsText, token, btnEl);
+          playFallbackAudio(ttsText, token, btnEl, true);
         }
       }
 
